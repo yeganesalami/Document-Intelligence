@@ -1,10 +1,17 @@
-"""Chunk every CUAD contract, embed the chunks, and save them in ChromaDB."""
+"""Chunk every CUAD contract, embed the chunks, and save them in ChromaDB.
+
+Contextual retrieval: each chunk is stored with a short header (contract name +
+section heading), and search combines embeddings with BM25 keyword search.
+"""
+import bisect
 import json
 import re
+from collections import defaultdict
 from pathlib import Path
 
 import chromadb
 import ollama
+from rank_bm25 import BM25Okapi
 
 # Lines like "ARTICLE II", "Section 5", "1.", "1.11 Term", "12. GOVERNING LAW"
 CONTRACTS_DIR = Path("data/CUAD_v1/full_contract_txt")
@@ -12,12 +19,13 @@ HEADING = re.compile(r"^[ \t]*((ARTICLE|Article|SECTION|Section)[ \t]+[\dIVXLC]+
 
 
 class ContractChunker:
-    def __init__(self, chunk_size=2000, overlap=200, db_path="chroma_db"):
+    def __init__(self, chunk_size=2000, overlap=200, db_path="chroma_db", collection="cuad_contextual"):
         self.chunk_size = chunk_size
         self.overlap = overlap
         self.collection = chromadb.PersistentClient(path=db_path).get_or_create_collection(
-            "cuad", metadata={"hnsw:space": "cosine"}
+            collection, metadata={"hnsw:space": "cosine"}
         )
+        self.query_vectors = {}  # cache, so the same question is only embedded once
 
     def load_contracts(self):
         """Return (name, text) for all 510 contracts."""
@@ -56,6 +64,16 @@ class ContractChunker:
     def chunk(self, text, start, end):
         return {"start": start, "end": end, "text": text[start:end]}
 
+    def add_context(self, name, text, chunks):
+        """Give each chunk a header: the contract it is from and the section it is in."""
+        headings = [m.start() for m in HEADING.finditer(text)]
+        for c in chunks:
+            # the last heading at or before the chunk's start is the section it belongs to
+            i = bisect.bisect_right(headings, c["start"]) - 1
+            section = text[headings[i]:].split("\n", 1)[0].strip()[:100] if i >= 0 else "Opening (title, parties, recitals)"
+            c["context"] = f"Contract: {name}\nSection: {section}\n\n"
+        return chunks
+
     def embed(self, texts, task="search_document"):
         # nomic-embed-text wants a "search_document: " or "search_query: " prefix
         return ollama.embed(model="nomic-embed-text", input=[f"{task}: {t}" for t in texts])["embeddings"]
@@ -64,11 +82,11 @@ class ContractChunker:
         vectors = []
         for i in range(0, len(chunks), 64):
             batch = chunks[i : i + 64]
-            embeddings = self.embed([c["text"] for c in batch])
+            embeddings = self.embed([c["context"] + c["text"] for c in batch])
             self.collection.upsert(
                 ids=[f"{doc_id}:{c['start']}" for c in batch],
                 embeddings=embeddings,
-                documents=[c["text"] for c in batch],
+                documents=[c["context"] + c["text"] for c in batch],
                 metadatas=[{"doc_id": doc_id, "start": c["start"], "end": c["end"]} for c in batch],
             )
             vectors += embeddings
@@ -80,7 +98,7 @@ class ContractChunker:
         contracts = []
 
         for n, (name, text) in enumerate(loaded, 1):
-            chunks = self.structural_chunks(text)
+            chunks = self.add_context(name, text, self.structural_chunks(text))
             vectors = self.save(name, chunks)
             contracts.append({
                 "doc_id": name,
@@ -92,6 +110,7 @@ class ContractChunker:
                         "start": c["start"],
                         "end": c["end"],
                         "characters": len(c["text"]),
+                        "context": c["context"],
                         "text": c["text"],
                         "embedding_size": len(v),
                         "embedding_preview": [round(x, 4) for x in v[:5]],
@@ -115,18 +134,48 @@ class ContractChunker:
         Path(json_path).write_text(json.dumps(result, indent=2))
         return result
 
-    def search(self, query, doc_id=None, k=5):
-        return self.collection.query(
-            query_embeddings=self.embed([query], task="search_query"),
+    def vector_search(self, query, doc_id=None, k=20):
+        """Ids of the k chunks whose embedding is closest to the query."""
+        if query not in self.query_vectors:
+            self.query_vectors[query] = self.embed([query], task="search_query")[0]
+        result = self.collection.query(
+            query_embeddings=[self.query_vectors[query]],
             n_results=k,
             where={"doc_id": doc_id} if doc_id else None,
+            include=[],
         )
+        return result["ids"][0]
+
+    def keyword_search(self, query, doc_id=None, k=20):
+        """Ids of the k chunks that best match the query's words (BM25)."""
+        stored = self.collection.get(where={"doc_id": doc_id} if doc_id else None, include=["documents"])
+        bm25 = BM25Okapi([words(d) for d in stored["documents"]])
+        scores = bm25.get_scores(words(query))
+        best = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:k]
+        return [stored["ids"][i] for i in best]
+
+    def search(self, query, doc_id=None, k=5):
+        """Hybrid search: merge embedding and keyword results (reciprocal rank fusion)."""
+        scores = defaultdict(float)
+        for ranking in (self.vector_search(query, doc_id), self.keyword_search(query, doc_id)):
+            for rank, chunk_id in enumerate(ranking):
+                scores[chunk_id] += 1 / (60 + rank)
+        best = sorted(scores, key=scores.get, reverse=True)[:k]
+
+        stored = self.collection.get(ids=best, include=["documents", "metadatas"])
+        by_id = {i: (d, m) for i, d, m in zip(stored["ids"], stored["documents"], stored["metadatas"])}
+        return [{"id": i, "score": round(scores[i], 4), "text": by_id[i][0], **by_id[i][1]} for i in best]
+
+
+def words(text):
+    return re.findall(r"\w+", text.lower())
 
 
 if __name__ == "__main__":
-    result = ContractChunker().chunk_all("results/chunks.json")
-    print(f"\nContracts:          {result['total_contracts']}")
-    print(f"Chunks:             {result['total_chunks']}")
-    print(f"Average chunk size: {result['average_chunk_characters']} characters")
-    print(f"Chunks in ChromaDB: {result['chunks_in_chromadb']}")
-    print("Saved to results/chunks.json")
+    chunker = ContractChunker()
+    if chunker.collection.count() == 0:
+        result = chunker.chunk_all("results/chunks.json")
+        print(f"\nContracts: {result['total_contracts']}  Chunks: {result['total_chunks']}  Saved to results/chunks.json")
+
+    for hit in chunker.search("governing law", k=5):
+        print(f"{hit['score']}  {hit['doc_id'][:50]}  {' '.join(hit['text'].split())[:80]}")
