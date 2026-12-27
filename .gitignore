@@ -2,3 +2,6 @@
 data/
 .DS_Store
 chroma_db/
+src/__pycache__/
+results/
+__pycache__/
